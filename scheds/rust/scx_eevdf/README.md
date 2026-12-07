@@ -637,6 +637,7 @@ says what that component implements and how it works.
 | `eevdf.bpf.h` | the types, the globals, the cid space and the two clocks |
 | `main.bpf.c` | the options, `ops.enqueue()`, `ops.dispatch()`, `ops.init()` and the ops tables |
 | `task.bpf.[ch]` | EEVDF itself: weights, vruntimes, deadlines, placement, and the task callbacks |
+| `bore.bpf.[ch]` | opt-in BORE 7.0.0 burst accounting, fork/group inheritance, and futex wait hooks |
 | `queue.bpf.[ch]` | the per-cid runnable queue, an EDQ per cid |
 | `idle.bpf.[ch]` | the idle bitmap, and where a task goes when it wakes |
 | `load.bpf.[ch]` | utilization, load, and the capacity a cid actually delivers |
@@ -650,6 +651,33 @@ says what that component implements and how it works.
 The components are included in the order they use each other, so none of them
 needs a forward declaration of another, and each callback lives in the
 component it belongs to rather than in `main.bpf.c`.
+
+## BORE mode (`--bore`)
+
+`--bore` enables an opt-in port of Masahito Suzuki's BORE (Burst-Oriented
+Response Enhancer) 7.0.0 policy on top of `scx_eevdf`:
+
+ - **Dynamic burst score.** Continuous execution between sleeps or yields is
+   accumulated in `burst_time`, mapped through the 8.8 fixed-point `log2(t + 1)`
+   penalty (`--bore-penalty-offset`, `--bore-penalty-scale`) to a 0..39 score
+   added to `static_prio`, and reweighted live as the score crosses integer
+   steps. Kernel threads (`PF_KTHREAD`) are exempt.
+ - **Sleep/yield smoothing and credit.** On sleep (`ops.quiescent`) and yield
+   (`ops.yield`), the burst resets and folds into `prev_penalty` via binary
+   smoothing (`--bore-smoothness`). Waking tasks receive a halved virtual slice
+   and deduct bounded sleep time (`--bore-credit-cap-us`) from their deadline.
+ - **Weight-aware wakeup preemption and futex boost.** `--bore-protect-slice-lv`
+   controls `RUN_TO_PARITY` slice protection and `do_preempt_weight()` bypass
+   for heavier (more interactive) wakees. When the kernel exposes
+   `futex_do_wait` in BTF, optional `fentry`/`fexit` probes grant futex waiters
+   a zero vslice and drop their slice protection.
+ - **Fork and thread-group inheritance.** Instead of walking kernel child and
+   thread lists under `tasklist_lock`, an `LRU_HASH` aggregate (`bore_agg_map`)
+   maintains live thread-group and parent/ancestor-hub penalty averages in O(1),
+   cached for `--bore-cache-lifetime-us` (`--bore-inherit-type`).
+ - **Base slice.** Unless `--slice-us` is passed, `--bore` defaults the base
+   slice to the smallest multiple of the tick period at least
+   `--bore-min-base-slice-us` (2 ms).
 
 ## Requirements
 

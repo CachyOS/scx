@@ -348,7 +348,7 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 {
 	struct cid_ctx __arena *cctx;
 	bool owed, p_idle, curr_idle, has_head;
-	u64 head_dl, min_slice = 0;
+	u64 head_dl, curr_dl, min_slice = 0;
 	pack_t *pk;
 
 	*cancel_protect = false;
@@ -419,6 +419,35 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 	}
 
 	/*
+	 * wakeup_preempt_fair() runs update_curr() before it compares, and
+	 * under BORE that retires a deadline the running task was picked with
+	 * at or behind its vruntime (sleep credit, futex): the credit buys the
+	 * pick, not immunity from every wakeup for the rest of the slice.
+	 */
+	curr_dl = bore_enabled ?
+		  curr_issued_dl(pk, curr_vruntime_at(pk, now)) : pk->curr_dl;
+
+	/*
+	 * BORE 7.0.0 do_preempt_weight(): companion to PREEMPT_SHORT that lets
+	 * a heavier (more interactive) eligible wakee override current's slice
+	 * protection when bore_protect_slice_lv is 1 (>=) or 2 (>).
+	 */
+	if (bore_enabled &&
+	    (bore_protect_slice_lv == 1 || bore_protect_slice_lv == 2) &&
+	    pk->curr_w) {
+		u64 wakee_w = task_weight(p, tctx);
+		bool heavier = bore_protect_slice_lv >= 2 ?
+			       (wakee_w > pk->curr_w) : (wakee_w >= pk->curr_w);
+
+		if (heavier &&
+		    (time_before(dl, curr_dl) ||
+		     (!no_eligibility && !curr_owed_service(pk, now)))) {
+			*cancel_protect = true;
+			goto preempt;
+		}
+	}
+
+	/*
 	 * A new task does not preempt otherwise: the parent is likely to exec
 	 * or to wait for it soon, and the two share little before that,
 	 *
@@ -435,7 +464,7 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 	 * RUN_TO_PARITY governed, and --no-run-to-parity drops it alone.
 	 */
 	owed = !no_eligibility && curr_owed_service(pk, now);
-	if (owed && !no_run_to_parity &&
+	if (owed && bore_protect_enabled(pk) &&
 	    time_before(curr_vruntime_at(pk, now), pk->curr_vprot))
 		goto update;
 
@@ -449,7 +478,7 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 	 * has had its share loses to the queued task whatever the deadlines
 	 * say. --no-eligibility keeps deciding on the deadlines alone.
 	 */
-	if ((owed || no_eligibility) && !time_before(dl, pk->curr_dl))
+	if ((owed || no_eligibility) && !time_before(dl, curr_dl))
 		goto update;
 
 	/*
@@ -582,7 +611,8 @@ bool BPF_STRUCT_OPS(eevdf_yield, struct task_struct *from,
 	 * DSQ is not covered; it is the run-now fast path and is drained at
 	 * the next dispatch, a slice end away at most.
 	 */
-	if (!cid_queued_test(cid) && !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL))
+	if (!bore_enabled &&
+	    !cid_queued_test(cid) && !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL))
 		return false;
 
 	tctx = try_lookup_task_ctx(from);
@@ -594,16 +624,37 @@ bool BPF_STRUCT_OPS(eevdf_yield, struct task_struct *from,
 	 * whether or not the one it was issued has been consumed, and the
 	 * cid's published view of what it is running up to date with both.
 	 * The reference read below is then exact rather than projected.
+	 *
+	 * Under BORE 7.0.0, yield_task_fair() charges runtime and restarts the
+	 * burst even when the yielder is the only runnable task on the CPU.
 	 */
 	now = scx_bpf_now();
 	tnow = cid_clock_task_owned(cid, now);
-	keep_charge(from, cid, tnow, true);
+
+	if (bore_enabled) {
+		keep_charge(from, cid, now, tnow, false);
+		bore_restart_burst(from, tctx, now, true, true);
+		keep_charge(from, cid, now, tnow, false);
+		if (!cid_queued_test(cid) &&
+		    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL))
+			return false;
+	} else {
+		keep_charge(from, cid, now, tnow, true);
+	}
 
 	if (time_after(tctx->se.vruntime,
 		       pack_vref_place(task_pack(tctx, cid), tnow)))
 		goto pick;
 
-	tctx->se.vruntime = tctx->se.deadline;
+	if (bore_enabled) {
+		if (tctx->bore.dl_vend &&
+		    time_before(tctx->se.vruntime, tctx->bore.dl_vend))
+			tctx->se.vruntime = tctx->bore.dl_vend;
+		tctx->bore.dl_vend = 0;
+		tctx->se.deadline = 0;
+	} else {
+		tctx->se.vruntime = tctx->se.deadline;
+	}
 
 	/*
 	 * The jump is service as far as the pack is concerned, the way
@@ -611,7 +662,7 @@ bool BPF_STRUCT_OPS(eevdf_yield, struct task_struct *from,
 	 * and it is a consumed request as far as the deadline is concerned.
 	 * Both are what this second settle-up is for.
 	 */
-	keep_charge(from, cid, tnow, true);
+	keep_charge(from, cid, now, tnow, true);
 
 pick:
 	/*

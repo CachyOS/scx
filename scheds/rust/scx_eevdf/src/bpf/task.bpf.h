@@ -9,6 +9,7 @@
 #pragma once
 
 #include "eevdf.bpf.h"
+#include "bore.bpf.h"
 #include "cgroup.bpf.h"
 #include "queue.bpf.h"
 
@@ -39,16 +40,25 @@
  * group on the cid, and what EEVDF charges and orders it by is its share of
  * the whole hierarchy, cached in @tctx, see task_h_refresh().
  */
-static u64 task_nice_weight(const struct task_struct *p)
+static u32 task_eff_prio(const struct task_struct *p, const task_ctx_t *tctx)
 {
-	u32 idx;
+	s32 prio = (s32)p->static_prio - MAX_RT_PRIO;
 
+	if (bore_enabled && tctx)
+		prio += bore_score(tctx);
+	if (prio < 0)
+		prio = 0;
+	else if (prio >= (s32)ARRAY_SIZE(prio_to_weight))
+		prio = ARRAY_SIZE(prio_to_weight) - 1;
+	return (u32)prio;
+}
+
+static u64 task_nice_weight(const struct task_struct *p, const task_ctx_t *tctx)
+{
 	if (p->policy == SCHED_IDLE)
 		return WEIGHT_IDLEPRIO;
 
-	idx = p->static_prio - MAX_RT_PRIO;
-	return idx < ARRAY_SIZE(prio_to_weight) ? prio_to_weight[idx] :
-						   NICE_0_WEIGHT;
+	return prio_to_weight[task_eff_prio(p, tctx)];
 }
 
 static u64 task_weight(const struct task_struct *p, const task_ctx_t *tctx)
@@ -56,7 +66,7 @@ static u64 task_weight(const struct task_struct *p, const task_ctx_t *tctx)
 	if (tctx && tctx->grp && tctx->se.vw)
 		return tctx->se.vw;
 
-	return task_nice_weight(p);
+	return task_nice_weight(p, tctx);
 }
 
 /*
@@ -88,9 +98,10 @@ static u64 scale_by_dl_weight(const struct task_struct *p,
 			      const task_ctx_t *tctx, u64 value)
 {
 	u64 weight = task_weight(p, tctx);
+	u64 min_w = bore_enabled ? BORE_MIN_DL_WEIGHT : MIN_DL_WEIGHT;
 
-	if (weight < MIN_DL_WEIGHT)
-		weight = MIN_DL_WEIGHT;
+	if (weight < min_w)
+		weight = min_w;
 
 	return value * NICE_0_WEIGHT / weight;
 }
@@ -167,9 +178,37 @@ static u64 task_request(const struct task_struct *p)
  * drift apart, so what is carried is its distance from the vruntime, not
  * the value, and only for a task that did not sleep.
  */
+static __always_inline bool task_dl_active(const task_ctx_t *tctx)
+{
+	if (!tctx->se.deadline)
+		return false;
+	if (bore_enabled)
+		return tctx->bore.dl_vend &&
+		       time_before(tctx->se.vruntime, tctx->bore.dl_vend);
+	return time_before(tctx->se.vruntime, tctx->se.deadline);
+}
+
+/*
+ * update_deadline() for BORE: once the task has actually run, a deadline its
+ * vruntime has reached is a consumed request, even if it was issued at or
+ * behind the vruntime by sleep credit or the futex zero vslice. Dropping
+ * @dl_vend makes the next task_dl() issue a fresh, full request, so the
+ * credit only buys the pick, as it does upstream, and not the whole slice.
+ * @dl_vend only exists to carry such a deadline from the enqueue to the
+ * first charge.
+ */
+static __always_inline void bore_deadline_consumed(task_ctx_t *tctx, u64 delta)
+{
+	if (bore_enabled && delta &&
+	    !time_before(tctx->se.vruntime, tctx->se.deadline))
+		tctx->bore.dl_vend = 0;
+}
+
 static u64 task_dl(const struct task_struct *p, task_ctx_t *tctx)
 {
 	u64 request = task_request(p);
+	u64 vend_slice, vslice, dl, credit;
+	bool initial, wake;
 
 	/*
 	 * sched_setattr() can change a runnable task's request between two
@@ -179,32 +218,53 @@ static u64 task_dl(const struct task_struct *p, task_ctx_t *tctx)
 	if (tctx->se.request != request) {
 		tctx->se.request = request;
 		tctx->se.deadline = 0;
+		if (bore_enabled)
+			tctx->bore.dl_vend = 0;
 	}
 
-	if (tctx->se.deadline && time_before(tctx->se.vruntime, tctx->se.deadline))
+	if (task_dl_active(tctx))
 		return tctx->se.deadline;
 
 	/*
 	 * A task that has just been forked asks for half a request the
-	 * first time, which is PLACE_DEADLINE_INITIAL:
-	 *
-	 *	if (sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL))
-	 *		vslice /= 2;
-	 *
-	 * The tasks it is joining are on average halfway through requests
-	 * of their own, so a whole one puts it behind all of them and it
-	 * waits out the competition before it has run at all. Half a
-	 * request is the average of what they have left, which is what
-	 * joining in the middle should cost. It buys no extra service: the
-	 * deadline is where the task sits in the order, the vruntime is
-	 * what it is charged, and only the first one is halved.
+	 * first time, which is PLACE_DEADLINE_INITIAL. Under BORE 7.0.0:
+	 *  - @dl_vend carries a deadline issued at or behind the vruntime
+	 *    (sleep credit, futex) from the enqueue to the first charge,
+	 *    where bore_deadline_consumed() retires it as update_deadline()
+	 *    does. It also bounds the hrtick, so a credited pick is not
+	 *    kicked off its CPU before it has run at all.
+	 *  - A task waking from futex_do_wait() gets a zero ordering vslice.
+	 *  - Both forked and waking tasks get half a vslice.
+	 *  - Waking tasks also deduct bounded sleep credit from the deadline.
 	 */
-	if (tctx->initial) {
-		tctx->initial = false;
-		request /= 2;
+	initial = tctx->initial;
+	tctx->initial = false;
+
+	if (!bore_enabled) {
+		if (initial)
+			request /= 2;
+		tctx->se.deadline = tctx->se.vruntime +
+				    scale_by_dl_weight(p, tctx, request);
+		return tctx->se.deadline;
 	}
 
-	tctx->se.deadline = tctx->se.vruntime + scale_by_dl_weight(p, tctx, request);
+	wake = tctx->bore.wake_place;
+	tctx->bore.wake_place = false;
+	credit = tctx->bore.wake_credit;
+	tctx->bore.wake_credit = 0;
+
+	vend_slice = scale_by_dl_weight(p, tctx, request);
+	if (initial || wake)
+		vend_slice >>= 1;
+	if (!vend_slice)
+		vend_slice = 1;
+	tctx->bore.dl_vend = (tctx->se.vruntime + vend_slice) ?: 1;
+
+	vslice = tctx->bore.futex_waiting ? 0 : vend_slice;
+	dl = tctx->se.vruntime + vslice;
+	if (bore_credit_cap_ns && wake && credit && dl > credit)
+		dl -= credit;
+	tctx->se.deadline = dl ?: 1;
 
 	return tctx->se.deadline;
 }
@@ -487,7 +547,12 @@ static void set_protect_slice(pack_t *pk, const sched_ent_t *se, u64 weight)
 	u64 slice = pk->curr_request, min_slice;
 	u64 vprot = pk->curr_dl;
 
-	if (no_run_to_parity) {
+	/*
+	 * The protection starts from the deadline, as set_protect_slice() does
+	 * upstream: a BORE pick whose deadline is at or behind its vruntime
+	 * (sleep credit, futex) gets none, and competes at the next decision.
+	 */
+	if (no_run_to_parity || (bore_enabled && !bore_protect_slice_lv)) {
 		pk->curr_vprot = pk->curr_v;
 		return;
 	}
@@ -524,9 +589,13 @@ static void shorten_protect_slice(pack_t *pk, u64 vprot)
 }
 
 /*
- * Drop @se out of its pack's reference, see pack_vref().
+ * Drop @se out of its pack's reference, see pack_vref(). @rejoin says the
+ * entity joins the same pack again right after, a reweight in place: the pack
+ * is not really empty then, even when @se was its only member, and must not
+ * count as having emptied, which forgives every delayed-dequeue debt owed to
+ * it and restarts its core scheduling epoch, see delay_debt().
  */
-static void vref_leave(sched_ent_t *se)
+static __always_inline void __vref_leave(sched_ent_t *se, bool rejoin)
 {
 	pack_t *pk = se->vpack;
 	u64 w;
@@ -545,12 +614,17 @@ static void vref_leave(sched_ent_t *se)
 		d = (s64)(pk->vref - se->vjoin_v);
 		__sync_fetch_and_add(&pk->vref,
 				     vdiv((s64)se->vjoin_w * d, w - se->vjoin_w));
-	} else {
+	} else if (!rejoin) {
 		/* Nothing left to pay a debt off, see delay_settle(). */
 		__sync_fetch_and_add(&pk->empty_gen, 1);
 	}
 
 	se->vpack = NULL;
+}
+
+static void vref_leave(sched_ent_t *se)
+{
+	__vref_leave(se, false);
 }
 
 /*
@@ -610,8 +684,56 @@ static void task_rescale(task_ctx_t *tctx, u64 w)
 		return;
 
 	se->vlag = vdiv(se->vlag * (s64)old, w);
+	if (bore_enabled) {
+		if (task_dl_active(tctx)) {
+			u64 old_dl_w = old < BORE_MIN_DL_WEIGHT ?
+				       BORE_MIN_DL_WEIGHT : old;
+			u64 new_dl_w = w < BORE_MIN_DL_WEIGHT ?
+				       BORE_MIN_DL_WEIGHT : w;
+			u64 rem = (tctx->bore.dl_vend - se->vruntime) *
+				  old_dl_w / new_dl_w;
+			u64 credit_off = tctx->bore.dl_vend > se->deadline ?
+					 tctx->bore.dl_vend - se->deadline : 0;
+			u64 new_vend = (se->vruntime + (rem ?: 1)) ?: 1;
+
+			tctx->bore.dl_vend = new_vend;
+			se->deadline = new_vend > credit_off ?
+				       (new_vend - credit_off) : 1;
+		} else {
+			tctx->bore.dl_vend = 0;
+			se->deadline = 0;
+		}
+		return;
+	}
 	if (se->deadline && time_before(se->vruntime, se->deadline))
 		se->deadline = se->vruntime + (se->deadline - se->vruntime) * old / w;
+}
+
+static void rebase_vruntime(task_ctx_t *tctx, u64 new_v)
+{
+	sched_ent_t *se = &tctx->se;
+
+	if (bore_enabled) {
+		if (task_dl_active(tctx)) {
+			u64 end_rel = tctx->bore.dl_vend - se->vruntime;
+			u64 credit_off = tctx->bore.dl_vend > se->deadline ?
+					 tctx->bore.dl_vend - se->deadline : 0;
+			u64 new_vend = (new_v + (end_rel ?: 1)) ?: 1;
+
+			tctx->bore.dl_vend = new_vend;
+			se->deadline = new_vend > credit_off ?
+				       (new_vend - credit_off) : 1;
+		} else {
+			tctx->bore.dl_vend = 0;
+			se->deadline = 0;
+		}
+		se->vruntime = new_v;
+		return;
+	}
+
+	se->deadline = se->deadline && time_before(se->vruntime, se->deadline) ?
+		       new_v + (se->deadline - se->vruntime) : 0;
+	se->vruntime = new_v;
 }
 
 /*
@@ -621,7 +743,7 @@ static void task_rescale(task_ctx_t *tctx, u64 w)
 static u64 task_join_weight(const struct task_struct *p, const task_ctx_t *tctx,
 			    s32 cid)
 {
-	u64 w = task_nice_weight(p);
+	u64 w = task_nice_weight(p, tctx);
 
 	if (!tctx->grp)
 		return w;
@@ -665,7 +787,7 @@ static void task_vref_join(s32 cid, const struct task_struct *p,
 	if (!pk)
 		return;
 	if (tctx->grp) {
-		tctx->gw = task_nice_weight(p);
+		tctx->gw = task_nice_weight(p, tctx);
 		tctx->gq = &tctx->grp[cid];
 		grp_load_add(tctx->gq, tctx->gw);
 		grp_nr_add(tctx->gq, 1);
@@ -704,9 +826,7 @@ static void task_h_refresh(task_ctx_t *tctx, u64 now)
 	lag = vdiv((s64)(vref - se->vruntime) * (s64)old, w);
 	vref_leave(se);
 	task_rescale(tctx, w);
-	se->deadline = se->deadline && time_before(se->vruntime, se->deadline) ?
-		       vref - lag + (se->deadline - se->vruntime) : 0;
-	se->vruntime = vref - lag;
+	rebase_vruntime(tctx, vref - lag);
 	vref_join(pk, se, w);
 }
 
@@ -770,19 +890,145 @@ static u64 task_run_delta(struct task_struct *p, task_ctx_t *tctx)
 }
 
 /*
+ * Reweight @p in place after a BORE burst score change.
+ *
+ * Mirrors reweight_task_by_prio() -> reweight_task_fair() in BORE 7.0.0:
+ * updates cgroup nice-weight contribution if grouped, rescales vlag and
+ * remaining deadline, and if the entity is currently a member of a pack,
+ * leaves and rejoins the pack at the new weight while rescaling vprot when
+ * @is_curr is true.
+ */
+static void task_reweight_live(const struct task_struct *p, task_ctx_t *tctx,
+			       u64 now, bool is_curr, bool vref_settled)
+{
+	sched_ent_t *se = &tctx->se;
+	pack_t *pk = se->vpack;
+	u64 nice_w, w, old, tnow, vref, new_v;
+	s64 lag, vprot_left = 0;
+	s32 cid;
+
+	if (p->policy == SCHED_IDLE)
+		return;
+
+	nice_w = task_nice_weight(p, tctx);
+	cid = pk ? pk->cid : scx_bpf_task_cid((struct task_struct *)p);
+	if (tctx->gq) {
+		grp_load_add(tctx->gq, (s64)nice_w - (s64)tctx->gw);
+		tctx->gw = nice_w;
+		w = grp_h_weight(tctx->gq, nice_w, false);
+	} else if (tctx->grp && cid_valid(cid)) {
+		w = grp_h_weight(&tctx->grp[cid], nice_w, true);
+	} else {
+		w = nice_w;
+	}
+
+	if (!pk) {
+		task_rescale(tctx, w);
+		return;
+	}
+
+	old = se->vjoin_w ?: se->vw;
+	if (!old || w == old) {
+		task_rescale(tctx, w);
+		return;
+	}
+
+	if (vref_settled) {
+		vref = pk->vsum_w == se->vjoin_w ? se->vruntime : pack_vref(pk);
+	} else {
+		tnow = cid_clock_task_at(pk->cid, now);
+		vref = pack_vref_place(pk, tnow);
+	}
+	lag = vdiv((s64)(vref - se->vruntime) * (s64)old, w);
+	if (is_curr && pk->curr_w)
+		vprot_left = (s64)(pk->curr_vprot - se->vruntime);
+
+	__vref_leave(se, true);
+	task_rescale(tctx, w);
+	new_v = vref - lag;
+	rebase_vruntime(tctx, new_v);
+	vref_join(pk, se, w);
+
+	if (is_curr && pk->curr_w)
+		pk->curr_vprot = new_v + vdiv(vprot_left * (s64)old, w);
+}
+
+static void bore_apply_penalty(const struct task_struct *p, task_ctx_t *tctx,
+			       u64 now, bool is_curr, bool vref_settled,
+			       bool force_sync)
+{
+	u32 prev_prio, new_prio;
+	u16 max_val, new_pen;
+
+	if (!bore_enabled || tctx->bore.stop_update)
+		return;
+
+	prev_prio = task_eff_prio(p, tctx);
+	max_val = tctx->bore.curr_penalty > tctx->bore.prev_penalty ?
+		  tctx->bore.curr_penalty : tctx->bore.prev_penalty;
+	new_pen = (p->flags & PF_KTHREAD) ? 0 : max_val;
+	tctx->bore.penalty = new_pen;
+	bore_sync_agg(tctx, new_pen, force_sync);
+
+	new_prio = task_eff_prio(p, tctx);
+	if (new_prio != prev_prio) {
+		tctx->bore.stop_update = true;
+		task_reweight_live(p, tctx, now, is_curr, vref_settled);
+		tctx->bore.stop_update = false;
+	}
+}
+
+static __always_inline void bore_update_curr(const struct task_struct *p,
+					     task_ctx_t *tctx, u64 delta_exec,
+					     u64 now, bool is_curr)
+{
+	u32 curr_pen;
+
+	if (!bore_enabled || !delta_exec || tctx->bore.stop_update)
+		return;
+
+	tctx->bore.burst_time += delta_exec;
+	curr_pen = bore_calc_penalty(tctx->bore.burst_time);
+	tctx->bore.curr_penalty = (u16)curr_pen;
+	if (curr_pen <= tctx->bore.prev_penalty)
+		return;
+	bore_apply_penalty(p, tctx, now, is_curr, true, false);
+}
+
+static void bore_restart_burst(const struct task_struct *p, task_ctx_t *tctx,
+			       u64 now, bool is_curr, bool vref_settled)
+{
+	u32 new_pen;
+
+	if (!bore_enabled)
+		return;
+
+	new_pen = bore_binary_smooth(tctx->bore.curr_penalty,
+				     tctx->bore.prev_penalty);
+	tctx->bore.prev_penalty = (u16)new_pen;
+	tctx->bore.curr_penalty = 0;
+	tctx->bore.burst_time = 0;
+	bore_apply_penalty(p, tctx, now, is_curr, vref_settled, true);
+}
+
+/*
  * Charge the service @p has taken since it was last charged, to its
  * vruntime, its pack and its cgroup's bandwidth, the way update_curr()
- * does. @now is @cid's task clock, which the projections of its progress
- * count from, see pack_vref_at().
+ * does. @now is the rq clock and @tnow is @cid's task clock, which the
+ * projections of its progress count from, see pack_vref_at().
  */
-static void charge_run(struct task_struct *p, task_ctx_t *tctx, s32 cid, u64 now)
+static __always_inline void charge_run(struct task_struct *p, task_ctx_t *tctx,
+				       s32 cid, u64 now, u64 tnow, bool is_curr)
 {
 	u64 delta = task_run_delta(p, tctx);
 
 	task_bw_charge(tctx, cid, delta);
 	tctx->se.vruntime += calc_delta_fair(p, tctx, delta);
-	tctx->last_run_at = now;
+	bore_deadline_consumed(tctx, delta);
+	tctx->last_run_at = tnow;
 	vref_charge(&tctx->se);
+	if (bore_enabled && delta)
+		bore_update_curr(p, tctx, delta, now, is_curr);
 }
 
 /*
@@ -826,7 +1072,8 @@ static void cid_set_sched_idle(struct cid_ctx __arena *cctx, bool idle)
  * only brings the accounting up to date, as update_curr() does: what is left
  * of the protection stands, and what wakeups took off it stays off.
  */
-static void keep_charge(struct task_struct *p, s32 cid, u64 now, bool picked)
+static void keep_charge(struct task_struct *p, s32 cid, u64 now, u64 tnow,
+			bool picked)
 {
 	struct cid_ctx __arena *cctx = cid_ctx(cid);
 	task_ctx_t *tctx = try_lookup_task_ctx(p);
@@ -837,12 +1084,14 @@ static void keep_charge(struct task_struct *p, s32 cid, u64 now, bool picked)
 		return;
 	pk = task_pack(tctx, cid);
 
-	charge_run(p, tctx, cid, now);
+	charge_run(p, tctx, cid, now, tnow, !picked);
 
 	pk->curr_dl = task_dl(p, tctx);
+	pk->curr_vend = bore_enabled ? tctx->bore.dl_vend : pk->curr_dl;
 	pk->curr_v = tctx->se.vruntime;
-	pk->curr_run_at = now;
+	pk->curr_run_at = tnow;
 	pk->curr_request = task_request(p);
+	pk->curr_futex_waiting = bore_enabled && tctx->bore.futex_waiting;
 	weight = task_weight(p, tctx);
 	if (picked)
 		set_protect_slice(pk, &tctx->se, weight);
@@ -874,7 +1123,7 @@ static void curr_h_refresh(struct task_struct *p, task_ctx_t *tctx, s32 cid,
 	u64 old;
 	s64 left;
 
-	keep_charge(p, cid, tnow, false);
+	keep_charge(p, cid, now, tnow, false);
 
 	old = tctx->se.vjoin_w;
 	left = (s64)(pk->curr_vprot - tctx->se.vruntime);
@@ -883,7 +1132,7 @@ static void curr_h_refresh(struct task_struct *p, task_ctx_t *tctx, s32 cid,
 		pk->curr_vprot = tctx->se.vruntime +
 			vdiv(left * (s64)old, tctx->se.vjoin_w);
 
-	keep_charge(p, cid, tnow, false);
+	keep_charge(p, cid, now, tnow, false);
 }
 
 /*
@@ -916,16 +1165,24 @@ static void curr_h_refresh(struct task_struct *p, task_ctx_t *tctx, s32 cid,
  * deadline the vruntime has already reached is a consumed request, and
  * is dropped either way, as update_deadline() would reissue it.
  */
-static void set_vruntime(sched_ent_t *se, u64 vruntime, bool sleep)
+static void set_vruntime(task_ctx_t *tctx, u64 vruntime, bool sleep)
 {
+	sched_ent_t *se = &tctx->se;
 	u64 rel = 0;
 
-	if (!sleep && !no_place_rel_deadline && se->deadline &&
-	    time_before(se->vruntime, se->deadline))
-		rel = se->deadline - se->vruntime;
+	if (!sleep && !no_place_rel_deadline) {
+		if (bore_enabled) {
+			rebase_vruntime(tctx, vruntime);
+			return;
+		}
+		if (se->deadline && time_before(se->vruntime, se->deadline))
+			rel = se->deadline - se->vruntime;
+	}
 
 	se->vruntime = vruntime;
 	se->deadline = rel ? vruntime + rel : 0;
+	if (bore_enabled)
+		tctx->bore.dl_vend = 0;
 }
 
 /*
@@ -1126,7 +1383,11 @@ static void place_task(s32 cid, const struct task_struct *p,
 			offset = compensate_place_offset(pk, &tctx->se, w, offset);
 			vruntime -= offset;
 		}
-		set_vruntime(&tctx->se, vruntime, sleep);
+		if (bore_enabled && sleep) {
+			tctx->bore.wake_place = true;
+			tctx->bore.wake_credit = bore_credit_ns(tctx, now);
+		}
+		set_vruntime(tctx, vruntime, sleep);
 	}
 	task_vref_join(cid, p, tctx);
 }
@@ -1172,15 +1433,15 @@ static void reweight_task(const struct task_struct *p, task_ctx_t *tctx,
 	 * then takes the share that gives it.
 	 */
 	if (tctx->gq) {
-		u64 nice_w = task_nice_weight(p);
+		u64 nice_w = task_nice_weight(p, tctx);
 
 		grp_load_add(tctx->gq, (s64)nice_w - (s64)tctx->gw);
 		tctx->gw = nice_w;
 		w = grp_h_weight(tctx->gq, nice_w, false);
 	} else if (tctx->grp && cid_valid(cid)) {
-		w = grp_h_weight(&tctx->grp[cid], task_nice_weight(p), true);
+		w = grp_h_weight(&tctx->grp[cid], task_nice_weight(p, tctx), true);
 	} else {
-		w = task_nice_weight(p);
+		w = task_nice_weight(p, tctx);
 	}
 
 	if (w == old)
@@ -1198,7 +1459,7 @@ static void reweight_task(const struct task_struct *p, task_ctx_t *tctx,
 
 		if (pk->vsum_w)
 			vruntime -= tctx->se.vlag;
-		set_vruntime(&tctx->se, vruntime, false);
+		set_vruntime(tctx, vruntime, false);
 	}
 }
 

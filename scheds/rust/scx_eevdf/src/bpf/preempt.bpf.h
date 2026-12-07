@@ -26,7 +26,7 @@ static void update_protect_slice(pack_t *pk, u64 now, u64 wakee_slice,
 	u64 slice = MIN(pk->curr_request, wakee_slice);
 	u64 vprot, vref;
 
-	if (no_run_to_parity || no_eligibility || !pk->curr_w)
+	if (!bore_protect_enabled(pk) || no_eligibility || !pk->curr_w)
 		return;
 	if (queued_min_slice && queued_min_slice < slice)
 		slice = queued_min_slice;
@@ -56,7 +56,7 @@ static void update_protect_slice(pack_t *pk, u64 now, u64 wakee_slice,
  */
 static bool protect_slice_over(pack_t *pk, u64 now)
 {
-	return !no_run_to_parity && !no_eligibility && pk->curr_w &&
+	return bore_protect_enabled(pk) && !no_eligibility && pk->curr_w &&
 	       !time_before(curr_vruntime_at(pk, now), pk->curr_vprot);
 }
 
@@ -93,7 +93,7 @@ static s64 curr_dl_in(pack_t *pk, u64 now)
 	if (time_before(now, run_at))
 		now = run_at;
 	v = pk->curr_v + (now - run_at) * NICE_0_WEIGHT / w;
-	vdelta = (s64)(pk->curr_dl - v);
+	vdelta = (s64)((bore_enabled ? pk->curr_vend : pk->curr_dl) - v);
 	if (vdelta <= 0)
 		return 0;
 
@@ -118,12 +118,31 @@ static s64 curr_dl_in(pack_t *pk, u64 now)
 #define KEEP_RUNNING_MAX_NS	100000000ULL
 
 /*
+ * The deadline the entity running in @pk holds at vruntime @v: the one it was
+ * picked with until the request is consumed, and past that the one
+ * update_deadline() would reissue from @v. A BORE deadline issued at or
+ * behind the vruntime (sleep credit, futex) counts as consumed as soon as the
+ * task has run, as it does upstream.
+ */
+static u64 curr_issued_dl(pack_t *pk, u64 v)
+{
+	u64 dl = pk->curr_dl, w = pk->curr_w;
+	u64 min_w = bore_enabled ? BORE_MIN_DL_WEIGHT : MIN_DL_WEIGHT;
+
+	if (dl && time_before(v, dl))
+		return dl;
+	if (w < min_w)
+		w = min_w;
+	return v + pk->curr_request * NICE_0_WEIGHT / w;
+}
+
+/*
  * The deadline the entity running in @pk would be picked again with at @now,
  * or false when it is not in the pick at all.
  */
 static bool curr_pick_dl(pack_t *pk, u64 now, u64 *dlp)
 {
-	u64 w, v, dl;
+	u64 w, v;
 
 	w = pk->curr_w;
 	if (!w)
@@ -158,14 +177,7 @@ static bool curr_pick_dl(pack_t *pk, u64 now, u64 *dlp)
 	 * has reached, which is what puts a task that has had its turn behind
 	 * the ones that have not.
 	 */
-	dl = pk->curr_dl;
-	if (!dl || !time_before(v, dl)) {
-		if (w < MIN_DL_WEIGHT)
-			w = MIN_DL_WEIGHT;
-		dl = v + pk->curr_request * NICE_0_WEIGHT / w;
-	}
-
-	*dlp = dl;
+	*dlp = curr_issued_dl(pk, v);
 	return true;
 }
 

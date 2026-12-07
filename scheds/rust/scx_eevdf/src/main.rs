@@ -535,6 +535,53 @@ struct Opts {
     #[clap(short = 'U', long, action = clap::ArgAction::SetTrue)]
     no_vref_update: bool,
 
+    /// Enable BORE (Burst-Oriented Response Enhancer) 7.0.0 extensions.
+    ///
+    /// Tracks each task's continuous CPU burst time, maps it through a
+    /// logarithmic penalty to a 0..39 dynamic priority offset, halves wakeup
+    /// deadlines, awards bounded sleep credit, overrides slice protection for
+    /// heavier interactive wakees, and inherits burst penalties across forks
+    /// and thread groups. Disabled by default so scx_eevdf matches upstream
+    /// fair.c EEVDF.
+    #[clap(long, action = clap::ArgAction::SetTrue)]
+    bore: bool,
+
+    /// BORE minimum base slice in microseconds (default: 2000).
+    ///
+    /// When --bore is enabled and --slice-us is not explicitly set, the base
+    /// slice is rounded up to the smallest multiple of the kernel tick period
+    /// at least this large, matching CONFIG_MIN_BASE_SLICE_NS in BORE 7.0.0.
+    #[clap(long, default_value = "2000", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+    bore_min_base_slice_us: u64,
+
+    /// BORE fork burst inheritance mode (0 = off, 1 = parent, 2 = ancestor hub).
+    #[clap(long, default_value = "2", value_parser = clap::value_parser!(u32).range(0..=2))]
+    bore_inherit_type: u32,
+
+    /// BORE binary smoothing shift when burst penalty grows across sleeps/yields (0..=3).
+    #[clap(long, default_value = "1", value_parser = clap::value_parser!(u32).range(0..=3))]
+    bore_smoothness: u32,
+
+    /// BORE logarithmic burst tolerance offset in bits (0..=63, default: 24).
+    #[clap(long, default_value = "24", value_parser = clap::value_parser!(u32).range(0..=63))]
+    bore_penalty_offset: u32,
+
+    /// BORE burst penalty scaling multiplier in 1/1024ths (0..=4095, default: 1536).
+    #[clap(long, default_value = "1536", value_parser = clap::value_parser!(u32).range(0..=4095))]
+    bore_penalty_scale: u32,
+
+    /// BORE fork/thread-group burst cache lifetime in microseconds (default: 75000).
+    #[clap(long, default_value = "75000", value_parser = clap::value_parser!(u64).range(0..=1_000_000_000))]
+    bore_cache_lifetime_us: u64,
+
+    /// BORE slice protection level (0 = off, 1 = allow >= weight preempt, 2 = > weight, 3 = full).
+    #[clap(long, default_value = "1", value_parser = clap::value_parser!(u32).range(0..=3))]
+    bore_protect_slice_lv: u32,
+
+    /// BORE maximum wakeup sleep credit subtracted from deadline in microseconds (0 disables).
+    #[clap(long, default_value = "16000", value_parser = clap::value_parser!(u64).range(0..=1_000_000))]
+    bore_credit_cap_us: u64,
+
     /// Enable stats monitoring with the specified interval.
     #[clap(long)]
     stats: Option<f64>,
@@ -697,6 +744,9 @@ struct Scheduler<'a> {
     /// The page counters of eevdf_arena_alloc_pages(), attached to the
     /// kernel's arena allocator for the life of the scheduler.
     _arena_links: Vec<libbpf_rs::Link>,
+    /// Optional BORE futex_do_wait fentry/fexit hooks, attached when --bore is
+    /// enabled and the kernel exposes futex_do_wait in BTF.
+    _bore_links: Vec<libbpf_rs::Link>,
     skel: BpfSkel<'a>,
     struct_ops: Option<libbpf_rs::Link>,
     stats_server: StatsServer<(), Metrics>,
@@ -848,6 +898,12 @@ fn base_slice_ns(nr_cpus: usize) -> u64 {
     factor * NORMALIZED_BASE_SLICE_NS
 }
 
+fn bore_base_slice_ns(tick: u64, min_base_slice_ns: u64) -> u64 {
+    let tick = tick.max(1);
+    let mult = min_base_slice_ns.div_ceil(tick).max(1);
+    tick.saturating_mul(mult)
+}
+
 /// Assign sorted, descending CPU capacities to tiers.
 ///
 /// Each capacity is compared with the fastest CPU in the current tier rather
@@ -914,15 +970,28 @@ impl<'a> Scheduler<'a> {
         report.field(if smt_enabled { "SMT on" } else { "SMT off" });
         report.row("build", build_id::full_version(env!("CARGO_PKG_VERSION")));
         report.row("kernel", console::kernel_release());
+        let tick = tick_ns();
         report.row(
             "tick",
-            format!("{} us (HZ={})", tick_ns() / 1000, 1_000_000_000 / tick_ns()),
+            format!("{} us (HZ={})", tick / 1000, 1_000_000_000 / tick),
         );
 
         let slice_ns = match opts.slice_us {
             Some(us) => {
                 let ns = us * 1000;
                 report.row("slice", format!("{us} us (--slice-us)"));
+                ns
+            }
+            None if opts.bore => {
+                let ns = bore_base_slice_ns(tick, opts.bore_min_base_slice_us * 1000);
+                report.row(
+                    "slice",
+                    format!(
+                        "{} us (BORE min_base_slice={} us rounded to tick)",
+                        ns / 1000,
+                        opts.bore_min_base_slice_us
+                    ),
+                );
                 ns
             }
             None => {
@@ -973,6 +1042,15 @@ impl<'a> Scheduler<'a> {
             &mut skel.progs.eevdf_arena_free_pages,
         ] {
             prog.set_autoload(opts.stats.is_some());
+            prog.set_autoattach(false);
+        }
+
+        let bore_futex_hooks = opts.bore && compat::ksym_exists("futex_do_wait").unwrap_or(false);
+        for prog in [
+            &mut skel.progs.eevdf_futex_do_wait_enter,
+            &mut skel.progs.eevdf_futex_do_wait_exit,
+        ] {
+            prog.set_autoload(bore_futex_hooks);
             prog.set_autoattach(false);
         }
 
@@ -1031,6 +1109,20 @@ impl<'a> Scheduler<'a> {
         if !cpu_max_enabled {
             skel.struct_ops.eevdf_ops_mut().cpuctl_set_bandwidth = std::ptr::null_mut();
             skel.struct_ops.eevdf_ops_cgroup_mut().cgroup_set_bandwidth = std::ptr::null_mut();
+        }
+        let disable_support =
+            opts.bore && compat::struct_has_field("sched_ext_ops_cid", "disable").unwrap_or(false);
+        if !disable_support {
+            skel.struct_ops.eevdf_ops_mut().disable = std::ptr::null_mut();
+            skel.struct_ops.eevdf_ops_cgroup_mut().disable = std::ptr::null_mut();
+        }
+        if opts.bore {
+            // BORE demotes sustained CPU hogs down toward nice +19 (weight 15);
+            // use sched_ext's 30s watchdog ceiling so heavy negative-nice
+            // contention cannot trip the 5s default timeout.
+            const BORE_WATCHDOG_TIMEOUT_MS: u32 = 30_000;
+            skel.struct_ops.eevdf_ops_mut().timeout_ms = BORE_WATCHDOG_TIMEOUT_MS;
+            skel.struct_ops.eevdf_ops_cgroup_mut().timeout_ms = BORE_WATCHDOG_TIMEOUT_MS;
         }
 
         // Override default BPF scheduling parameters.
@@ -1092,6 +1184,29 @@ impl<'a> Scheduler<'a> {
         rodata.no_delay_requeue = opts.no_delay_requeue;
         rodata.no_hrtick = opts.no_hrtick;
         rodata.no_vref_update = opts.no_vref_update;
+        rodata.bore_enabled = opts.bore;
+        rodata.bore_inherit_type = opts.bore_inherit_type;
+        rodata.bore_smoothness = opts.bore_smoothness;
+        rodata.bore_penalty_offset = opts.bore_penalty_offset;
+        rodata.bore_penalty_scale = opts.bore_penalty_scale;
+        rodata.bore_cache_lifetime_ns = opts.bore_cache_lifetime_us.saturating_mul(1000);
+        rodata.bore_protect_slice_lv = opts.bore_protect_slice_lv;
+        rodata.bore_credit_cap_ns = opts.bore_credit_cap_us.saturating_mul(1000);
+        if opts.bore {
+            report.row(
+                "BORE",
+                format!(
+                    "on (7.0.0: offset={}, scale={}, smooth={}, inherit={}, protect_lv={}, credit={} us, futex={})",
+                    opts.bore_penalty_offset,
+                    opts.bore_penalty_scale,
+                    opts.bore_smoothness,
+                    opts.bore_inherit_type,
+                    opts.bore_protect_slice_lv,
+                    opts.bore_credit_cap_us,
+                    if bore_futex_hooks { "on" } else { "off" }
+                ),
+            );
+        }
 
         // Follow the capacity classes selected by the kernel unless explicitly
         // overridden. cpu_capacity is topology_get_cpu_scale(), the same input
@@ -1241,6 +1356,13 @@ impl<'a> Scheduler<'a> {
             .hrticks
             .set_max_entries(nr_cpus as u32)
             .context("sizing the hrtick map")?;
+        if opts.bore {
+            const BORE_AGG_MAP_ENTRIES: u32 = 65536;
+            skel.maps
+                .bore_agg_map
+                .set_max_entries(BORE_AGG_MAP_ENTRIES)
+                .context("sizing the BORE burst-aggregate map")?;
+        }
 
         // Load the BPF program for validation.
         let mut skel = if cgroup_names {
@@ -1263,6 +1385,19 @@ impl<'a> Scheduler<'a> {
                 match prog.attach() {
                     Ok(link) => arena_links.push(link),
                     Err(e) => warn!("arena memory will not be counted: attaching to {name}: {e}"),
+                }
+            }
+        }
+
+        let mut bore_links = Vec::new();
+        if bore_futex_hooks {
+            for (prog, name) in [
+                (&skel.progs.eevdf_futex_do_wait_enter, "futex_do_wait entry"),
+                (&skel.progs.eevdf_futex_do_wait_exit, "futex_do_wait exit"),
+            ] {
+                match prog.attach() {
+                    Ok(link) => bore_links.push(link),
+                    Err(e) => warn!("BORE futex boost disabled: attaching to {name}: {e}"),
                 }
             }
         }
@@ -1438,6 +1573,7 @@ impl<'a> Scheduler<'a> {
         Ok(Self {
             _arenalib: arenalib,
             _arena_links: arena_links,
+            _bore_links: bore_links,
             skel,
             struct_ops,
             stats_server,
@@ -1484,6 +1620,7 @@ impl<'a> Scheduler<'a> {
         }
 
         let _ = self.struct_ops.take();
+        self._bore_links.clear();
 
         // A graceful unregister is reported in the console style; an error
         // exit keeps the standard report, with the debug dump on stderr.
@@ -1609,8 +1746,17 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::bore_base_slice_ns;
     use super::capacity_tiers;
     use super::kernel_major_minor;
+
+    #[test]
+    fn bore_base_slice_rounds_up_to_tick() {
+        assert_eq!(bore_base_slice_ns(1_000_000, 2_000_000), 2_000_000);
+        assert_eq!(bore_base_slice_ns(4_000_000, 2_000_000), 4_000_000);
+        assert_eq!(bore_base_slice_ns(3_333_333, 2_000_000), 3_333_333);
+        assert_eq!(bore_base_slice_ns(1_000_000, 2_500_000), 3_000_000);
+    }
 
     #[test]
     fn parses_kernel_major_minor() {

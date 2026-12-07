@@ -77,6 +77,7 @@
  * cgroup_*.
  */
 #include "eevdf.bpf.h"
+#include "bore.bpf.h"
 #include "balance.bpf.h"
 #include "cgroup.bpf.h"
 #include "idle.bpf.h"
@@ -309,6 +310,19 @@ const volatile bool proxy_exec;
 const volatile bool no_hrtick;
 
 /*
+ * Burst-Oriented Response Enhancer (BORE 7.0.0) options. Disabled by default
+ * so plain scx_eevdf matches upstream fair.c EEVDF.
+ */
+const volatile bool bore_enabled;
+const volatile u32 bore_inherit_type = 2;
+const volatile u32 bore_smoothness = 1;
+const volatile u32 bore_penalty_offset = 24;
+const volatile u32 bore_penalty_scale = 1536;
+const volatile u64 bore_cache_lifetime_ns = 75000000ULL;
+const volatile u32 bore_protect_slice_lv = 1;
+const volatile u64 bore_credit_cap_ns = 16000000ULL;
+
+/*
  * Not __hot_written: these are touched once per periodic LLC balance, a couple
  * of dozen times a second for the whole machine, so they have no business
  * taking a cache line each the way the per-wakeup counters above do.
@@ -384,6 +398,7 @@ int BPF_PROG(eevdf_arena_free_pages, void *map, void *ptr, u32 page_cnt)
 #include "preempt.bpf.c"
 #include "balance.bpf.c"
 #include "task.bpf.c"
+#include "bore.bpf.c"
 
 /*
  * Return true if @p is here because a direct dispatch of it was refused.
@@ -625,8 +640,11 @@ queue:
 	 */
 	if (displaced && !no_eligibility && no_eligible_scan &&
 	    time_after(tctx->se.vruntime,
-		       pack_vref_place(task_pack(tctx, prev_cid), tnow)))
+		       pack_vref_place(task_pack(tctx, prev_cid), tnow))) {
 		tctx->se.deadline = 0;
+		if (bore_enabled)
+			tctx->bore.dl_vend = 0;
+	}
 
 	/* The first deadline clears the mark of a new task. */
 	fork = tctx->initial;
@@ -927,7 +945,7 @@ void BPF_STRUCT_OPS(eevdf_dispatch, s32 cid, struct task_struct *prev)
 			return;
 		/* Nothing to hand over: @prev stays, and no requeue follows. */
 		WRITE_ONCE(cid_ctx(cid)->requeue_pending, 0);
-		keep_charge(prev, cid, tnow, true);
+		keep_charge(prev, cid, now, tnow, true);
 		/*
 		 * Unless its cgroup is out of bandwidth: leave the slice ended
 		 * and let the kernel hand it back. SCX_OPS_ENQ_LAST is what
@@ -1152,6 +1170,14 @@ void BPF_STRUCT_OPS(eevdf_dump_task, struct scx_dump_ctx *dctx,
 	scx_bpf_dump("eevdf head=%llu W=%llu request=%llu vlag=%lld\n",
 		     READ_ONCE(pk->edq.first_deadline), READ_ONCE(pk->vsum_w),
 		     READ_ONCE(tctx->se.request), READ_ONCE(tctx->se.vlag));
+	if (bore_enabled)
+		scx_bpf_dump("eevdf bore score=%u pen=%u prev=%u curr=%u burst=%llu vend=%llu futex=%u\n",
+			     bore_score(tctx), READ_ONCE(tctx->bore.penalty),
+			     READ_ONCE(tctx->bore.prev_penalty),
+			     READ_ONCE(tctx->bore.curr_penalty),
+			     READ_ONCE(tctx->bore.burst_time),
+			     READ_ONCE(tctx->bore.dl_vend),
+			     READ_ONCE(tctx->bore.futex_waiting));
 }
 
 /*
@@ -1172,6 +1198,7 @@ void BPF_STRUCT_OPS(eevdf_dump_task, struct scx_dump_ctx *dctx,
 	.stopping		= (void *)eevdf_stopping,		\
 	.update_idle		= (void *)eevdf_update_idle,		\
 	.enable			= (void *)eevdf_enable,		\
+	.disable		= (void *)eevdf_disable,		\
 	.set_weight		= (void *)eevdf_set_weight,		\
 	.set_cmask		= (void *)eevdf_set_cmask,		\
 	.init_task		= (void *)eevdf_init_task,		\

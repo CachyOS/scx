@@ -186,6 +186,8 @@ void BPF_STRUCT_OPS(eevdf_quiescent, struct task_struct *p, u64 deq_flags)
 	pk = tctx->se.vpack;
 	cid = pk ? pk->cid : scx_bpf_task_cid(p);
 	if (cid_valid(cid)) {
+		bool settled = false;
+
 		if (!pk)
 			pk = task_pack(tctx, cid);
 		/*
@@ -199,10 +201,27 @@ void BPF_STRUCT_OPS(eevdf_quiescent, struct task_struct *p, u64 deq_flags)
 		 * It is charged only: keep_charge() would publish it again as
 		 * the cid's running task, which ops.stopping() has withdrawn.
 		 */
-		if (scx_bpf_task_running(p) && cid == scx_bpf_task_cid(p))
-			charge_run(p, tctx, cid, cid_clock_task_owned(cid, now));
+		if (scx_bpf_task_running(p) && cid == scx_bpf_task_cid(p)) {
+			charge_run(p, tctx, cid, now,
+				   cid_clock_task_owned(cid, now), false);
+			settled = true;
+		}
+		/*
+		 * Restart the burst while @tctx is still joined to @pk and its
+		 * cgroup queue @gq (matching dequeue_task_fair() running
+		 * restart_burst_bore() before __dequeue_task()), so lag and
+		 * delay_debt() stay on the cgroup hierarchical weight scale.
+		 */
+		if (bore_enabled && (deq_flags & SCX_DEQ_SLEEP)) {
+			bore_note_sleep(tctx, now);
+			bore_restart_burst(p, tctx, now, false, settled);
+		}
 		lag = task_lag_at(p, tctx, pk, now);
 		tctx->se.vlag = lag;
+	} else if (bore_enabled && (deq_flags & SCX_DEQ_SLEEP)) {
+		bore_note_sleep(tctx, now);
+		bore_restart_burst(p, tctx, now, false, false);
+		lag = tctx->se.vlag;
 	}
 	task_vref_leave(tctx);
 
@@ -321,10 +340,12 @@ void BPF_STRUCT_OPS(eevdf_running, struct task_struct *p)
 		pack_t *pk = task_pack(tctx, cid);
 
 		pk->curr_dl = task_dl(p, tctx);
+		pk->curr_vend = bore_enabled ? tctx->bore.dl_vend : pk->curr_dl;
 		pk->curr_v = tctx->se.vruntime;
 		pk->curr_run_at = tctx->last_run_at;
 		pk->curr_since = tctx->last_run_at;
 		pk->curr_request = task_request(p);
+		pk->curr_futex_waiting = bore_enabled && tctx->bore.futex_waiting;
 		weight = task_weight(p, tctx);
 		set_protect_slice(pk, &tctx->se, weight);
 		pk->curr_se = &tctx->se;
@@ -397,7 +418,10 @@ void BPF_STRUCT_OPS(eevdf_stopping, struct task_struct *p, bool runnable)
 	 *	se->vruntime += calc_delta_fair(delta_exec, se);
 	 */
 	tctx->se.vruntime += calc_delta_fair(p, tctx, slice);
+	bore_deadline_consumed(tctx, slice);
 	vref_charge(&tctx->se);
+	if (bore_enabled && slice)
+		bore_update_curr(p, tctx, slice, tctx->last_stop_at, false);
 	/*
 	 * The next charge starts from here, as update_se() moves exec_start:
 	 * ops.quiescent() follows for a task that blocks, and must find
@@ -431,8 +455,11 @@ void BPF_STRUCT_OPS(eevdf_stopping, struct task_struct *p, bool runnable)
 	 */
 	if (cid_valid(cid)) {
 		struct cid_ctx __arena *cctx = cid_ctx(cid);
+		pack_t *pk = task_pack(tctx, cid);
 
-		task_pack(tctx, cid)->curr_w = 0;
+		pk->curr_w = 0;
+		pk->curr_vend = 0;
+		pk->curr_futex_waiting = false;
 		cid_set_sched_idle(cctx, false);
 	}
 }
@@ -464,7 +491,34 @@ void BPF_STRUCT_OPS(eevdf_enable, struct task_struct *p)
 		tctx->dispatch_migrate_cid = -1;
 		tctx->pressure_migrate = false;
 		tctx->place_pending = false;
+		if (bore_enabled) {
+			/*
+			 * switched_to_fair() calls reset_task_bore() when a
+			 * task re-enters from another class. Keep the penalty
+			 * inherited at fork on the task's very first enable.
+			 */
+			if (tctx->bore.enabled_once) {
+				bore_reset_task(tctx);
+				tctx->se.vw = task_nice_weight(p, tctx);
+			} else {
+				tctx->bore.enabled_once = true;
+			}
+			tctx->bore.dl_vend = 0;
+			bore_agg_join(p, tctx);
+		}
 	}
+}
+
+void BPF_STRUCT_OPS(eevdf_disable, struct task_struct *p)
+{
+	task_ctx_t *tctx;
+
+	TOUCH_ARENA();
+	if (!bore_enabled)
+		return;
+	tctx = try_lookup_task_ctx(p);
+	if (tctx)
+		bore_agg_leave(tctx);
 }
 
 /*
@@ -493,6 +547,12 @@ void BPF_STRUCT_OPS(eevdf_set_weight, struct task_struct *p, u32 weight)
 	if (!tctx)
 		return;
 
+	if (bore_enabled) {
+		if (p->policy == SCHED_IDLE)
+			bore_agg_leave(tctx);
+		else
+			bore_agg_join(p, tctx);
+	}
 	reweight_task(p, tctx, p->on_rq);
 }
 
@@ -556,7 +616,8 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(eevdf_init_task, struct task_struct *p,
 	tctx->recent_used_cid = -1;
 	WRITE_ONCE(tctx->grp, NULL);
 	WRITE_ONCE(tctx->gq, NULL);
-	tctx->se.vw = task_nice_weight(p);
+	bore_init_task(p, tctx, args->fork);
+	tctx->se.vw = task_nice_weight(p, tctx);
 	/* What it ran before it came under this scheduler is not charged. */
 	tctx->charged = p->se.sum_exec_runtime;
 
@@ -590,5 +651,6 @@ void BPF_STRUCT_OPS(eevdf_exit_task, struct task_struct *p,
 		scx_bpf_error("EDQ detach failed for pid %d: %d", p->pid, ret);
 		return;
 	}
+	bore_agg_leave(tctx);
 	scx_free(&task_ctx_allocator, tctx);
 }

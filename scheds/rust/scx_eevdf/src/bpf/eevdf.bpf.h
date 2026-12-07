@@ -89,6 +89,14 @@ extern const volatile bool no_delay_dequeue;
 extern const volatile bool no_delay_requeue;
 extern const volatile bool proxy_exec;
 extern const volatile bool no_hrtick;
+extern const volatile bool bore_enabled;
+extern const volatile u32 bore_inherit_type;
+extern const volatile u32 bore_smoothness;
+extern const volatile u32 bore_penalty_offset;
+extern const volatile u32 bore_penalty_scale;
+extern const volatile u64 bore_cache_lifetime_ns;
+extern const volatile u32 bore_protect_slice_lv;
+extern const volatile u64 bore_credit_cap_ns;
 
 extern u32 nr_sched_idle_curr;
 extern volatile u64 nr_sis_updates;
@@ -171,6 +179,29 @@ struct grp_hdr;
  * anything holding the node reaches the whole context. Task storage only maps
  * the task to it, see try_lookup_task_ctx().
  */
+struct bore_task_ctx {
+	u64 burst_time;
+	u64 credit_sleep;
+	u64 wake_credit;
+	u64 dl_vend;
+	u64 tgid_start;		/* start_time of the group leader, see bore_agg_key */
+	u64 parent_start;	/* start_time of @parent_pid */
+	u64 hub_start;		/* start_time of @hub_pid */
+	u32 tgid;
+	u32 parent_pid;
+	u32 hub_pid;
+	u16 prev_penalty;
+	u16 curr_penalty;
+	u16 penalty;
+	u16 reported_pen;
+	bool stop_update;
+	bool futex_waiting;
+	bool wake_place;
+	bool agg_joined;
+	bool subtree_joined;
+	bool enabled_once;
+};
+
 struct task_ctx {
 	struct sched_ent se;	/* first, EDQ pops return its address */
 	u64 last_run_at;
@@ -200,6 +231,7 @@ struct task_ctx {
 	/* still owed its first, halved request, see task_dl() */
 	bool initial;
 	bool place_pending;	/* a direct dispatch left its placement to ops.running() */
+	struct bore_task_ctx bore; /* kept last so --bore off keeps hot cache lines */
 };
 
 typedef struct task_ctx __arena task_ctx_t;
@@ -324,6 +356,7 @@ struct pack {
 	u64 vref_rem;
 	u64 empty_gen;		/* bumped when the last member leaves */
 	u64 curr_dl;		/* deadline of the entity running here */
+	u64 curr_vend;		/* BORE: virtual slice end of the entity running here */
 	u64 curr_v;		/* its vruntime when it was picked */
 	u64 curr_w;		/* its weight */
 	u64 curr_run_at;	/* when its service was last charged */
@@ -332,6 +365,7 @@ struct pack {
 	u64 curr_vprot;		/* protected vruntime, see set_protect_slice() */
 	struct sched_ent __arena *curr_se;	/* its entity, see pack_vref_alone() */
 	s32 cid;		/* the cid whose task clock the pack runs in */
+	bool curr_futex_waiting; /* BORE: running task was sleeping in futex_do_wait() */
 	struct scx_edq edq;
 };
 

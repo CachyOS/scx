@@ -1498,7 +1498,9 @@ void BPF_STRUCT_OPS(eevdf_tick, struct task_struct *p)
 	bool queued;
 	s32 cid = scx_bpf_this_cid(), peer;
 	struct task_struct *head;
-	u64 now, tid;
+	bool queued_here, charged = false;
+	u64 now, tnow = 0, tid;
+	bool have_tnow = false;
 
 	TOUCH_ARENA();
 	now = scx_bpf_now();
@@ -1506,15 +1508,34 @@ void BPF_STRUCT_OPS(eevdf_tick, struct task_struct *p)
 	if (!cid_valid(cid))
 		return;
 	topo = cid_topo(cid);
+	queued_here = cid_queued_test(cid);
+
+	/*
+	 * Under BORE, charge the running task at every tick (mirroring
+	 * entity_tick() -> update_curr() -> update_curr_bore()) so long CPU
+	 * bursts accrue penalty and degrade weight even when running alone or
+	 * before slice expiry.
+	 */
+	if (bore_enabled) {
+		tnow = cid_clock_task_owned(cid, now);
+		have_tnow = true;
+		keep_charge(p, cid, now, tnow, false);
+		charged = true;
+	}
 
 	/*
 	 * A run that has used up its protection is asked again when there is
 	 * something to ask for, entity_tick() running update_curr(). The
 	 * dispatch that follows the ended slice is the pick, keep_running().
 	 */
-	if (cid_queued_test(cid) &&
-	    protect_slice_over(cid_pack(cid), cid_clock_task_owned(cid, now)))
-		scx_bpf_task_set_slice(p, 0);
+	if (queued_here) {
+		if (!have_tnow) {
+			tnow = cid_clock_task_owned(cid, now);
+			have_tnow = true;
+		}
+		if (protect_slice_over(cid_pack(cid), tnow))
+			scx_bpf_task_set_slice(p, 0);
+	}
 
 	/*
 	 * The share a task's groups give it moves with the tasks that come and
@@ -1536,9 +1557,14 @@ void BPF_STRUCT_OPS(eevdf_tick, struct task_struct *p)
 		}
 
 		if (tctx && tctx->gq && tctx->se.vpack &&
-		    grp_h_weight(tctx->gq, tctx->gw, false) != tctx->se.vjoin_w)
-			curr_h_refresh(p, tctx, cid, now,
-				       cid_clock_task_owned(cid, now));
+		    grp_h_weight(tctx->gq, tctx->gw, false) != tctx->se.vjoin_w) {
+			if (!have_tnow) {
+				tnow = cid_clock_task_owned(cid, now);
+				have_tnow = true;
+			}
+			curr_h_refresh(p, tctx, cid, now, tnow);
+			charged = true;
+		}
 
 		/*
 		 * Bring the bandwidth of the groups it runs in up to date and
@@ -1549,7 +1575,11 @@ void BPF_STRUCT_OPS(eevdf_tick, struct task_struct *p)
 		 * left running a whole slice past a limit it has reached.
 		 */
 		if (bw_enabled() && tctx) {
-			keep_charge(p, cid, cid_clock_task_owned(cid, now), false);
+			if (!charged) {
+				if (!have_tnow)
+					tnow = cid_clock_task_owned(cid, now);
+				keep_charge(p, cid, now, tnow, false);
+			}
 			if (task_bw_throttled(tctx, cid, now, true))
 				scx_bpf_task_set_slice(p, 0);
 		}
