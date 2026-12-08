@@ -582,6 +582,10 @@ struct Opts {
     #[clap(long, default_value = "16000", value_parser = clap::value_parser!(u64).range(0..=1_000_000))]
     bore_credit_cap_us: u64,
 
+    /// Disable BORE futex_do_wait fentry/fexit hooks (for A/B testing trampoline overhead).
+    #[clap(long, action = clap::ArgAction::SetTrue)]
+    bore_no_futex_wait: bool,
+
     /// Enable stats monitoring with the specified interval.
     #[clap(long)]
     stats: Option<f64>,
@@ -1045,7 +1049,9 @@ impl<'a> Scheduler<'a> {
             prog.set_autoattach(false);
         }
 
-        let bore_futex_hooks = opts.bore && compat::ksym_exists("futex_do_wait").unwrap_or(false);
+        let bore_futex_hooks = opts.bore
+            && !opts.bore_no_futex_wait
+            && compat::ksym_exists("futex_do_wait").unwrap_or(false);
         for prog in [
             &mut skel.progs.eevdf_futex_do_wait_enter,
             &mut skel.progs.eevdf_futex_do_wait_exit,

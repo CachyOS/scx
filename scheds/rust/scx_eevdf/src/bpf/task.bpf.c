@@ -340,12 +340,14 @@ void BPF_STRUCT_OPS(eevdf_running, struct task_struct *p)
 		pack_t *pk = task_pack(tctx, cid);
 
 		pk->curr_dl = task_dl(p, tctx);
-		pk->curr_vend = bore_enabled ? tctx->bore.dl_vend : pk->curr_dl;
 		pk->curr_v = tctx->se.vruntime;
 		pk->curr_run_at = tctx->last_run_at;
 		pk->curr_since = tctx->last_run_at;
 		pk->curr_request = task_request(p);
-		pk->curr_futex_waiting = bore_enabled && tctx->bore.futex_waiting;
+		if (bore_enabled) {
+			pk->curr_vend = tctx->bore.dl_vend;
+			pk->curr_futex_waiting = tctx->bore.futex_waiting;
+		}
 		weight = task_weight(p, tctx);
 		set_protect_slice(pk, &tctx->se, weight);
 		pk->curr_se = &tctx->se;
@@ -458,8 +460,10 @@ void BPF_STRUCT_OPS(eevdf_stopping, struct task_struct *p, bool runnable)
 		pack_t *pk = task_pack(tctx, cid);
 
 		pk->curr_w = 0;
-		pk->curr_vend = 0;
-		pk->curr_futex_waiting = false;
+		if (bore_enabled) {
+			pk->curr_vend = 0;
+			pk->curr_futex_waiting = false;
+		}
 		cid_set_sched_idle(cctx, false);
 	}
 }

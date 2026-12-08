@@ -262,7 +262,7 @@ static u64 task_dl(const struct task_struct *p, task_ctx_t *tctx)
 
 	vslice = tctx->bore.futex_waiting ? 0 : vend_slice;
 	dl = tctx->se.vruntime + vslice;
-	if (bore_credit_cap_ns && wake && credit && dl > credit)
+	if (bore_credit_cap_ns && wake && credit)
 		dl -= credit;
 	tctx->se.deadline = dl ?: 1;
 
@@ -692,13 +692,13 @@ static void task_rescale(task_ctx_t *tctx, u64 w)
 				       BORE_MIN_DL_WEIGHT : w;
 			u64 rem = (tctx->bore.dl_vend - se->vruntime) *
 				  old_dl_w / new_dl_w;
-			u64 credit_off = tctx->bore.dl_vend > se->deadline ?
+			u64 credit_off = time_after(tctx->bore.dl_vend,
+						    se->deadline) ?
 					 tctx->bore.dl_vend - se->deadline : 0;
 			u64 new_vend = (se->vruntime + (rem ?: 1)) ?: 1;
 
 			tctx->bore.dl_vend = new_vend;
-			se->deadline = new_vend > credit_off ?
-				       (new_vend - credit_off) : 1;
+			se->deadline = (new_vend - credit_off) ?: 1;
 		} else {
 			tctx->bore.dl_vend = 0;
 			se->deadline = 0;
@@ -716,13 +716,13 @@ static void rebase_vruntime(task_ctx_t *tctx, u64 new_v)
 	if (bore_enabled) {
 		if (task_dl_active(tctx)) {
 			u64 end_rel = tctx->bore.dl_vend - se->vruntime;
-			u64 credit_off = tctx->bore.dl_vend > se->deadline ?
+			u64 credit_off = time_after(tctx->bore.dl_vend,
+						    se->deadline) ?
 					 tctx->bore.dl_vend - se->deadline : 0;
 			u64 new_vend = (new_v + (end_rel ?: 1)) ?: 1;
 
 			tctx->bore.dl_vend = new_vend;
-			se->deadline = new_vend > credit_off ?
-				       (new_vend - credit_off) : 1;
+			se->deadline = (new_vend - credit_off) ?: 1;
 		} else {
 			tctx->bore.dl_vend = 0;
 			se->deadline = 0;
@@ -1114,11 +1114,13 @@ static void keep_charge(struct task_struct *p, s32 cid, u64 now, u64 tnow,
 	charge_run(p, tctx, cid, now, tnow, !picked);
 
 	pk->curr_dl = task_dl(p, tctx);
-	pk->curr_vend = bore_enabled ? tctx->bore.dl_vend : pk->curr_dl;
 	pk->curr_v = tctx->se.vruntime;
 	pk->curr_run_at = tnow;
 	pk->curr_request = task_request(p);
-	pk->curr_futex_waiting = bore_enabled && tctx->bore.futex_waiting;
+	if (bore_enabled) {
+		pk->curr_vend = tctx->bore.dl_vend;
+		pk->curr_futex_waiting = tctx->bore.futex_waiting;
+	}
 	weight = task_weight(p, tctx);
 	if (picked)
 		set_protect_slice(pk, &tctx->se, weight);

@@ -180,16 +180,11 @@ struct grp_hdr;
  * the task to it, see try_lookup_task_ctx().
  */
 struct bore_task_ctx {
+	/* Hot per-switch fields packed into the first cache line. */
 	u64 burst_time;
 	u64 credit_sleep;
 	u64 wake_credit;
 	u64 dl_vend;
-	u64 tgid_start;		/* start_time of the group leader, see bore_agg_key */
-	u64 parent_start;	/* start_time of @parent_pid */
-	u64 hub_start;		/* start_time of @hub_pid */
-	u32 tgid;
-	u32 parent_pid;
-	u32 hub_pid;
 	u16 prev_penalty;
 	u16 curr_penalty;
 	u16 penalty;
@@ -197,9 +192,16 @@ struct bore_task_ctx {
 	bool stop_update;
 	bool futex_waiting;
 	bool wake_place;
+	/* Cold fork/exit/aggregate membership fields. */
 	bool agg_joined;
 	bool subtree_joined;
 	bool enabled_once;
+	u32 tgid;
+	u32 parent_pid;
+	u32 hub_pid;
+	u64 tgid_start;		/* start_time of the group leader, see bore_agg_key */
+	u64 parent_start;	/* start_time of @parent_pid */
+	u64 hub_start;		/* start_time of @hub_pid */
 };
 
 struct task_ctx {
@@ -356,7 +358,6 @@ struct pack {
 	u64 vref_rem;
 	u64 empty_gen;		/* bumped when the last member leaves */
 	u64 curr_dl;		/* deadline of the entity running here */
-	u64 curr_vend;		/* BORE: virtual slice end of the entity running here */
 	u64 curr_v;		/* its vruntime when it was picked */
 	u64 curr_w;		/* its weight */
 	u64 curr_run_at;	/* when its service was last charged */
@@ -365,8 +366,10 @@ struct pack {
 	u64 curr_vprot;		/* protected vruntime, see set_protect_slice() */
 	struct sched_ent __arena *curr_se;	/* its entity, see pack_vref_alone() */
 	s32 cid;		/* the cid whose task clock the pack runs in */
-	bool curr_futex_waiting; /* BORE: running task was sleeping in futex_do_wait() */
 	struct scx_edq edq;
+	/* BORE-only fields kept last so --bore off preserves hot pack layout. */
+	u64 curr_vend;		/* BORE: virtual slice end of the entity running here */
+	bool curr_futex_waiting; /* BORE: running task was sleeping in futex_do_wait() */
 };
 
 struct core_sched_state {

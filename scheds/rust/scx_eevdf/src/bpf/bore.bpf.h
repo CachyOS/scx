@@ -492,7 +492,17 @@ static void bore_init_task(const struct task_struct *p, task_ctx_t *tctx,
 				sole_child = 1;
 			}
 
-			self_pen = hub_pid == parent_pid ? parent_pen : 0;
+			if (hub_pid == parent_pid) {
+				self_pen = parent_pen;
+			} else {
+				u64 hub_ptr = BPF_CORE_READ(anc, scx.dsq_vtime);
+				task_ctx_t *hub_tctx = (task_ctx_t *)hub_ptr;
+
+				self_pen = hub_tctx ?
+					   READ_ONCE(hub_tctx->bore.penalty) : 0;
+				if (self_pen > BORE_MAX_BURST_PENALTY)
+					self_pen = BORE_MAX_BURST_PENALTY;
+			}
 			inherited = bore_agg_query(hub_pid, hub_start,
 						   BORE_AGG_SUBTREE, self_pen,
 						   now);
