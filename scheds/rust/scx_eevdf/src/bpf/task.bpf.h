@@ -982,26 +982,37 @@ static __always_inline void bore_update_curr(const struct task_struct *p,
 					     task_ctx_t *tctx, u64 delta_exec,
 					     u64 now, bool is_curr)
 {
+	u64 burst;
 	u32 curr_pen;
 
 	if (!bore_enabled || !delta_exec || tctx->bore.stop_update)
 		return;
 
-	tctx->bore.burst_time += delta_exec;
-	curr_pen = bore_calc_penalty(tctx->bore.burst_time);
+	burst = tctx->bore.burst_time + delta_exec;
+	tctx->bore.burst_time = burst;
+
+	/*
+	 * Below 2^(offset - 1) ns, log2p1(burst) <= offset, so
+	 * bore_calc_penalty(burst) is guaranteed to be 0 and curr_penalty is
+	 * already 0 (burst_time only grows until bore_restart_burst() resets
+	 * both). Skip bore_clz64() on every short burst.
+	 */
+	if (bore_penalty_offset &&
+	    burst <= (1ULL << ((bore_penalty_offset - 1) & 63)))
+		return;
+
+	curr_pen = bore_calc_penalty(burst);
 	tctx->bore.curr_penalty = (u16)curr_pen;
 	if (curr_pen <= tctx->bore.prev_penalty)
 		return;
 	bore_apply_penalty(p, tctx, now, is_curr, true, false);
 }
 
-static void bore_restart_burst(const struct task_struct *p, task_ctx_t *tctx,
-			       u64 now, bool is_curr, bool vref_settled)
+static void __bore_restart_burst_slow(const struct task_struct *p,
+				      task_ctx_t *tctx, u64 now, bool is_curr,
+				      bool vref_settled)
 {
 	u32 new_pen;
-
-	if (!bore_enabled)
-		return;
 
 	new_pen = bore_binary_smooth(tctx->bore.curr_penalty,
 				     tctx->bore.prev_penalty);
@@ -1009,6 +1020,22 @@ static void bore_restart_burst(const struct task_struct *p, task_ctx_t *tctx,
 	tctx->bore.curr_penalty = 0;
 	tctx->bore.burst_time = 0;
 	bore_apply_penalty(p, tctx, now, is_curr, vref_settled, true);
+}
+
+static __always_inline void bore_restart_burst(const struct task_struct *p,
+					       task_ctx_t *tctx, u64 now,
+					       bool is_curr, bool vref_settled)
+{
+	if (!bore_enabled)
+		return;
+
+	if (!(tctx->bore.curr_penalty | tctx->bore.prev_penalty |
+	      tctx->bore.penalty | tctx->bore.reported_pen)) {
+		tctx->bore.burst_time = 0;
+		return;
+	}
+
+	__bore_restart_burst_slow(p, tctx, now, is_curr, vref_settled);
 }
 
 /*

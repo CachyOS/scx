@@ -442,6 +442,8 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 		if (heavier &&
 		    (time_before(dl, curr_dl) ||
 		     (!no_eligibility && !curr_owed_service(pk, now)))) {
+			if (has_head && !time_before(dl, head_dl))
+				goto update;
 			*cancel_protect = true;
 			goto preempt;
 		}
